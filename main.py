@@ -1,111 +1,270 @@
-from astrbot.api.event import filter, AstrMessageEvent
-from astrbot.api.star import Context, Star, register
-from astrbot.api.message_components import Plain
+"""占星骰子：本地解读版。
+
+掷出「行星-星座-宫位」三骰，解读完全由本地知识库生成，不调用 AI。
+每个维度独立成篇，再合起来给组合解读与行动建议。
+"""
+from __future__ import annotations
+
 import random
-import asyncio
+from typing import Any
 
-# 占星骰子符号库
-PLANETS = ["太阳", "月亮", "水星", "金星", "火星", "木星", "土星", "天王星", "海王星", "冥王星"]
-ZODIAC_SIGNS = ["白羊座", "金牛座", "双子座", "巨蟹座", "狮子座", "处女座", "天秤座", "天蝎座", "射手座", "摩羯座", "水瓶座", "双鱼座"]
-HOUSES = ["第1宫(自我)", "第2宫(财富)", "第3宫(沟通)", "第4宫(家庭)", 
-          "第5宫(创造)", "第6宫(健康)", "第7宫(关系)", "第8宫(蜕变)",
-          "第9宫(探索)", "第10宫(事业)", "第11宫(社群)", "第12宫(潜意识)"]
+from astrbot.api import AstrBotConfig, logger
+from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.star import Context, Star, register
 
-@register("zhanxing", "雨爲/yuweitk", "占星骰子占卜插件", "1.0.0")
+from .buttons import build_keyboard, is_own_button, send_with_buttons
+from .zhanxing_deep import (
+    ELEMENT_HINT,
+    HOUSES_DEEP,
+    PLANETS_DEEP,
+    ZODIAC_DEEP,
+)
+
+PLANETS = list(PLANETS_DEEP.keys())
+ZODIAC_SIGNS = list(ZODIAC_DEEP.keys())
+HOUSES = list(HOUSES_DEEP.keys())
+
+# 宫位在骰面上的显示名（带领域提示）
+HOUSE_LABEL = {
+    "第1宫": "第1宫(自我)",
+    "第2宫": "第2宫(财富)",
+    "第3宫": "第3宫(沟通)",
+    "第4宫": "第4宫(家庭)",
+    "第5宫": "第5宫(创造)",
+    "第6宫": "第6宫(健康)",
+    "第7宫": "第7宫(关系)",
+    "第8宫": "第8宫(蜕变)",
+    "第9宫": "第9宫(探索)",
+    "第10宫": "第10宫(事业)",
+    "第11宫": "第11宫(社群)",
+    "第12宫": "第12宫(潜意识)",
+}
+
+# 默认按钮：再掷一次、查符号、或让机器人细解
+DEFAULT_BUTTONS = [
+    {
+        "__template_key": "button",
+        "id": "again",
+        "label": "再掷一次",
+        "action": "command",
+        "value": "/占星",
+        "style": "primary",
+        "row": 0,
+    },
+    {
+        "__template_key": "button",
+        "id": "ask",
+        "label": "细解一下",
+        "action": "input",
+        "value": "帮我详细解读这次骰子",
+        "style": "success",
+        "row": 0,
+    },
+    {
+        "__template_key": "button",
+        "id": "symbol",
+        "label": "查符号",
+        "action": "input",
+        "value": "/占星符号 ",
+        "style": "default",
+        "row": 1,
+    },
+]
+
+
+@register("zhanxing", "雨爲/yuweitk", "占星骰子占卜插件（本地解读）", "1.2.0")
 class ZhanxingDivinationPlugin(Star):
-    def __init__(self, context: Context):
+    def __init__(self, context: Context, config: AstrBotConfig | None = None):
         super().__init__(context)
-        self.symbol_meanings = {
-            # 行星象征意义
-            "太阳": "核心自我、生命力、父亲形象",
-            "月亮": "情绪、安全感、母亲形象",
-            "水星": "思维、沟通、学习能力",
-            "金星": "爱情、美感、价值观",
-            "火星": "行动力、欲望、竞争",
-            "木星": "扩张、幸运、信念",
-            "土星": "限制、责任、现实考验",
-            "天王星": "变革、创新、突发状况",
-            "海王星": "灵感、迷惑、灵性",
-            "冥王星": "蜕变、权力、深层潜意识",
-            
-            # 星座象征模式
-            "白羊座": "开创、冲动、直接行动",
-            "金牛座": "稳定、感官享受、固执",
-            "双子座": "交流、变化、好奇心",
-            "巨蟹座": "情感、保护、家庭导向",
-            "狮子座": "创造、表现、领导力",
-            "处女座": "分析、服务、追求完美",
-            "天秤座": "平衡、关系、审美",
-            "天蝎座": "深度、转化、强烈情感",
-            "射手座": "探索、自由、哲学思考",
-            "摩羯座": "责任、成就、实际规划",
-            "水瓶座": "创新、独立、人道主义",
-            "双鱼座": "直觉、共情、超越现实",
-        }
-    
+        # 框架在插件没有配置文件时只传 context，这里必须允许 config 为空。
+        self.config = config if config is not None else {}
+        # 兼容旧的查询接口
+        self.symbol_meanings: dict[str, str] = {}
+        for key, value in PLANETS_DEEP.items():
+            self.symbol_meanings[key] = value["key"]
+        for key, value in ZODIAC_DEEP.items():
+            self.symbol_meanings[key] = value["key"]
+        logger.info("[占星骰子] 插件已加载")
+
+    # ---------- 解读 ----------
+
+    def _interpret(self, planet: str, zodiac: str, house: str, question: str) -> str:
+        """把三个骰面拼成一份完整解读。"""
+        p = PLANETS_DEEP[planet]
+        z = ZODIAC_DEEP[zodiac]
+        h = HOUSES_DEEP[house]
+        element = z.get("element", "")
+        element_hint = ELEMENT_HINT.get(element, "")
+
+        out: list[str] = []
+
+        # 1. 骰面
+        out.append(f"🪐 骰面：{planet} - {zodiac} - {HOUSE_LABEL.get(house, house)}")
+        if question:
+            out.append(f"所问：{question}")
+        out.append("")
+
+        # 2. 三维度拆解
+        out.append("【行星 · 驱动力】")
+        out.append(f"{planet}：{p['key']}")
+        out.append(p["essence"])
+        out.append(p["myth"])
+        out.append("")
+
+        out.append("【星座 · 表现方式】")
+        out.append(
+            f"{zodiac}：{z['key']}（{z['element']}象 · {z['mode']}）"
+        )
+        out.append(z["essence"])
+        out.append(f"它让这件事{z['style']}。")
+        if element_hint:
+            out.append(f"{element_hint}。")
+        out.append("")
+
+        out.append("【宫位 · 作用领域】")
+        out.append(f"{house}：{h['key']}")
+        out.append(h["essence"])
+        out.append(f"所以这件事{h['field']}，{h['focus']}。")
+        out.append("")
+
+        # 3. 组合解读
+        out.append("【组合解读】")
+        out.append(
+            f"{planet}的驱动力，借由{zodiac}「{z['style']}」的方式显现，"
+            f"最终落在{house}所指的{h['key'].split('、')[0]}领域。"
+        )
+        out.append(
+            f"换句话说：你内心真正想要的是「{p['key'].split('、')[0]}」，"
+            f"但它会以「{z['key'].split('、')[0]}」的方式显现，"
+            f"并且集中体现在「{h['key'].split('、')[0]}」这件事上。"
+        )
+        out.append("")
+
+        # 4. 正反两面
+        out.append("【能量状态】")
+        out.append(f"顺畅时：{p['up']}")
+        out.append(f"受阻时：{p['down']}")
+        out.append(f"需要留意：{z['shadow']}")
+        out.append("")
+
+        # 5. 分场景启示
+        out.append("【分场景启示】")
+        for scene in ("感情", "事业", "成长"):
+            text = z.get("scenes", {}).get(scene) or h.get("scenes", {}).get(scene)
+            if text:
+                out.append(f"· {scene}：{text}")
+        # 再补一条宫位专属
+        house_scene = h.get("scenes", {}).get("感情", "")
+        if house_scene:
+            out.append(f"· 领域提醒：{house_scene}")
+        out.append("")
+
+        # 6. 行动建议
+        out.append("【行动建议】")
+        out.append(p["action"])
+        out.append("")
+
+        out.append("星辰只给方向，路还是要自己走。")
+        return "\n".join(out)
+
+    # ---------- 指令 ----------
+
     @filter.command("占星")
     async def cast_zhanxing(self, event: AstrMessageEvent, question: str = ""):
-        """占星骰子占卜
-        用法: /占星 [你的问题]
-        示例: /占星 我该怎样改善感情关系?
-        """
-        # 1. 生成骰子结果
-        planet = random.choice(PLANETS)
-        zodiac = random.choice(ZODIAC_SIGNS)
-        house = random.choice(HOUSES)
-        dice_result = f"{planet}-{zodiac}-{house.split('(')[0]}"
-        
-        # 2. 发送初步结果
-        yield event.plain_result(f"🔮 您掷出了: {dice_result}")
-        if question:
-            yield event.plain_result(f"❓ 您的问题: {question}")
-        yield event.plain_result("🪄 正在用星辰智慧为您解读...")
-
-        # 3. 构建LLM提示
-        prompt = (
-            f"你是一位资深占星师，请用专业但易懂的方式解读以下占星骰子组合:\n"
-            f"骰子: {planet}落在{zodiac}{house}\n"
-            f"象征解读: {self.symbol_meanings[planet]}; {self.symbol_meanings[zodiac]}; {house}\n\n"
-            f"请根据{'问题: '+question if question else '无特定问题'}进行不超过200字的解读，"
-            "包含以下要素:\n"
-            "1. 组合能量分析\n"
-            "2. 短期趋势建议\n"
-            "3. 行动提示\n"
-            "用🌙⭐💫等符号分段，避免使用'你'字"
-        )
-        
-        # 4. 调用LLM解读 - 修复了request_llm使用方式
+        """掷占星骰子。用法：/占星 [你的问题]"""
+        event.stop_event()
         try:
-            # 直接yield request_llm返回的结果
-            yield event.request_llm(
-                prompt=prompt,
-                session_id=event.unified_msg_origin,
-                system_prompt="你是有2000年经验的玄学大师，用诗意的隐喻给出启示"
+            planet = random.choice(PLANETS)
+            zodiac = random.choice(ZODIAC_SIGNS)
+            house = random.choice(HOUSES)
+            text = self._interpret(planet, zodiac, house, (question or "").strip())
+            logger.info(f"[占星骰子] {planet}-{zodiac}-{house}")
+            sent = await send_with_buttons(
+                event,
+                text,
+                self.config.get("buttons"),
+                callback_prefix="zx",
+                fallback=DEFAULT_BUTTONS,
+                log=logger.warning,
             )
-        except Exception as e:
-            # 使用MessageChain发送错误消息
-            yield event.plain_result(f"解读失败: {str(e)}")
-            # 提供基础解读
-            basic_meaning = (
-                f"基础解读:\n"
-                f"{planet}代表{self.symbol_meanings[planet].split('、')[0]}\n"
-                f"{zodiac}带来{self.symbol_meanings[zodiac].split('、')[0]}的能量\n"
-                f"{house}显示主要影响领域"
+            if not sent:
+                yield event.plain_result(text)
+        except Exception as exc:
+            logger.error(f"[占星骰子] 解读失败：{exc}")
+            yield event.plain_result(f"解读失败：{exc}")
+
+    @filter.command("占星符号")
+    async def explain_symbol(self, event: AstrMessageEvent, symbol: str = ""):
+        """查询占星符号含义。用法：/占星符号 天蝎座"""
+        event.stop_event()
+        name = (symbol or "").strip()
+        if not name:
+            yield event.plain_result(
+                "请指定符号，例如：/占星符号 天蝎座\n"
+                f"可用行星：{'、'.join(PLANETS)}\n"
+                f"可用星座：{'、'.join(ZODIAC_SIGNS)}\n"
+                f"可用宫位：{'、'.join(HOUSES)}"
             )
-            yield event.plain_result(basic_meaning)
-    
-    @filter.command("symbol")
-    async def explain_symbol(self, event: AstrMessageEvent, symbol: str):
-        """查询占星符号含义
-        用法: /symbol [符号名称]
-        示例: /symbol 天蝎座
-        """
-        if symbol in self.symbol_meanings:
-            # 使用MessageChain发送消息
-            yield event.plain_result(f"✨ {symbol} 含义:\n{self.symbol_meanings[symbol]}")
+            return
+
+        if name in PLANETS_DEEP:
+            d = PLANETS_DEEP[name]
+            yield event.plain_result(
+                f"✨ {name}（行星）\n"
+                f"关键词：{d['key']}\n\n"
+                f"{d['essence']}\n\n"
+                f"{d['myth']}\n\n"
+                f"顺畅时：{d['up']}\n"
+                f"受阻时：{d['down']}\n"
+                f"建议：{d['action']}"
+            )
+        elif name in ZODIAC_DEEP:
+            d = ZODIAC_DEEP[name]
+            yield event.plain_result(
+                f"✨ {name}（星座 · {d['element']}象 · {d['mode']}）\n"
+                f"关键词：{d['key']}\n\n"
+                f"{d['essence']}\n\n"
+                f"表现方式：{d['style']}\n"
+                f"阴影面：{d['shadow']}"
+            )
+        elif name in HOUSES_DEEP:
+            d = HOUSES_DEEP[name]
+            yield event.plain_result(
+                f"✨ {name}（宫位）\n"
+                f"领域：{d['key']}\n\n"
+                f"{d['essence']}\n\n"
+                f"关注点：{d['focus']}"
+            )
         else:
-            # 使用MessageChain发送消息
-            yield event.plain_result(f"未找到符号: {symbol}\n可用符号: {', '.join(self.symbol_meanings.keys())}")
+            yield event.plain_result(
+                f"未找到符号：{name}\n"
+                f"可用行星：{'、'.join(PLANETS)}\n"
+                f"可用星座：{'、'.join(ZODIAC_SIGNS)}\n"
+                f"可用宫位：{'、'.join(HOUSES)}"
+            )
+
+    @filter.button_action()
+    async def on_button(self, event: AstrMessageEvent):
+        """处理本插件按钮的 callback 动作。"""
+        interaction = event.get_button_interaction()
+        if interaction is None:
+            return
+        if not is_own_button(interaction.action_id, "zx"):
+            return
+        event.stop_event()
+        data = interaction.data or {}
+        value = str(data.get("c") or "").strip()
+        if not value:
+            return
+        try:
+            if value.startswith("/占星"):
+                async for item in self.cast_zhanxing(event, ""):
+                    yield item
+            else:
+                yield event.plain_result(f"未知动作：{value}")
+        except Exception as exc:
+            logger.error(f"[占星骰子] 按钮处理失败：{exc}")
+            yield event.plain_result(f"执行失败：{exc}")
 
     async def terminate(self):
-        print("占星骰子插件已卸载")
+        logger.info("[占星骰子] 插件已卸载")

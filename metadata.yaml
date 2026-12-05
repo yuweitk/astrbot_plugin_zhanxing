@@ -1,5 +1,6 @@
-name: 占星骰子
+name: astrbot_plugin_zhanxing
+display_name: 占星骰子
+desc: 占星骰子占卜，行星-星座-宫位三维本地解读
+version: v1.2.0
 author: 雨爲/yuweitk
-description: 结合LLM大模型进行占星骰子占卜的插件
-version: 1.0.0
-repository: https://github.com/yuweitk/astrbot_plugin_zhanxing
+repo: https://github.com/yuweitk/astrbot_plugin_zhanxing

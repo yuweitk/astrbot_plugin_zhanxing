@@ -3,18 +3,22 @@
 掷出「行星-星座-宫位」三骰，解读完全由本地知识库生成，不调用 AI。
 每个维度独立成篇，再合起来给组合解读与行动建议。
 """
+
 from __future__ import annotations
 
 import random
-from typing import Any
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, register
 
-from .buttons import build_keyboard, is_own_button, send_with_buttons
+from .buttons import (
+    is_own_button,
+    resolve_wake_prefix,
+    send_with_buttons,
+)
+from .dice_reading import interpret
 from .zhanxing_deep import (
-    ELEMENT_HINT,
     HOUSES_DEEP,
     PLANETS_DEEP,
     ZODIAC_DEEP,
@@ -24,22 +28,6 @@ PLANETS = list(PLANETS_DEEP.keys())
 ZODIAC_SIGNS = list(ZODIAC_DEEP.keys())
 HOUSES = list(HOUSES_DEEP.keys())
 
-# 宫位在骰面上的显示名（带领域提示）
-HOUSE_LABEL = {
-    "第1宫": "第1宫(自我)",
-    "第2宫": "第2宫(财富)",
-    "第3宫": "第3宫(沟通)",
-    "第4宫": "第4宫(家庭)",
-    "第5宫": "第5宫(创造)",
-    "第6宫": "第6宫(健康)",
-    "第7宫": "第7宫(关系)",
-    "第8宫": "第8宫(蜕变)",
-    "第9宫": "第9宫(探索)",
-    "第10宫": "第10宫(事业)",
-    "第11宫": "第11宫(社群)",
-    "第12宫": "第12宫(潜意识)",
-}
-
 # 默认按钮：再掷一次、查符号、或让机器人细解
 DEFAULT_BUTTONS = [
     {
@@ -47,7 +35,7 @@ DEFAULT_BUTTONS = [
         "id": "again",
         "label": "再掷一次",
         "action": "command",
-        "value": "/占星",
+        "value": "占星",
         "style": "primary",
         "row": 0,
     },
@@ -65,7 +53,7 @@ DEFAULT_BUTTONS = [
         "id": "symbol",
         "label": "查符号",
         "action": "input",
-        "value": "/占星符号 ",
+        "value": "占星符号 ",
         "style": "default",
         "row": 1,
     },
@@ -89,83 +77,7 @@ class ZhanxingDivinationPlugin(Star):
     # ---------- 解读 ----------
 
     def _interpret(self, planet: str, zodiac: str, house: str, question: str) -> str:
-        """把三个骰面拼成一份完整解读。"""
-        p = PLANETS_DEEP[planet]
-        z = ZODIAC_DEEP[zodiac]
-        h = HOUSES_DEEP[house]
-        element = z.get("element", "")
-        element_hint = ELEMENT_HINT.get(element, "")
-
-        out: list[str] = []
-
-        # 1. 骰面
-        out.append(f"🪐 骰面：{planet} - {zodiac} - {HOUSE_LABEL.get(house, house)}")
-        if question:
-            out.append(f"所问：{question}")
-        out.append("")
-
-        # 2. 三维度拆解
-        out.append("【行星 · 驱动力】")
-        out.append(f"{planet}：{p['key']}")
-        out.append(p["essence"])
-        out.append(p["myth"])
-        out.append("")
-
-        out.append("【星座 · 表现方式】")
-        out.append(
-            f"{zodiac}：{z['key']}（{z['element']}象 · {z['mode']}）"
-        )
-        out.append(z["essence"])
-        out.append(f"它让这件事{z['style']}。")
-        if element_hint:
-            out.append(f"{element_hint}。")
-        out.append("")
-
-        out.append("【宫位 · 作用领域】")
-        out.append(f"{house}：{h['key']}")
-        out.append(h["essence"])
-        out.append(f"所以这件事{h['field']}，{h['focus']}。")
-        out.append("")
-
-        # 3. 组合解读
-        out.append("【组合解读】")
-        out.append(
-            f"{planet}的驱动力，借由{zodiac}「{z['style']}」的方式显现，"
-            f"最终落在{house}所指的{h['key'].split('、')[0]}领域。"
-        )
-        out.append(
-            f"换句话说：你内心真正想要的是「{p['key'].split('、')[0]}」，"
-            f"但它会以「{z['key'].split('、')[0]}」的方式显现，"
-            f"并且集中体现在「{h['key'].split('、')[0]}」这件事上。"
-        )
-        out.append("")
-
-        # 4. 正反两面
-        out.append("【能量状态】")
-        out.append(f"顺畅时：{p['up']}")
-        out.append(f"受阻时：{p['down']}")
-        out.append(f"需要留意：{z['shadow']}")
-        out.append("")
-
-        # 5. 分场景启示
-        out.append("【分场景启示】")
-        for scene in ("感情", "事业", "成长"):
-            text = z.get("scenes", {}).get(scene) or h.get("scenes", {}).get(scene)
-            if text:
-                out.append(f"· {scene}：{text}")
-        # 再补一条宫位专属
-        house_scene = h.get("scenes", {}).get("感情", "")
-        if house_scene:
-            out.append(f"· 领域提醒：{house_scene}")
-        out.append("")
-
-        # 6. 行动建议
-        out.append("【行动建议】")
-        out.append(p["action"])
-        out.append("")
-
-        out.append("星辰只给方向，路还是要自己走。")
-        return "\n".join(out)
+        return interpret(planet, zodiac, house, question)
 
     # ---------- 指令 ----------
 
@@ -174,6 +86,9 @@ class ZhanxingDivinationPlugin(Star):
         """掷占星骰子。用法：/占星 [你的问题]"""
         event.stop_event()
         try:
+            raw = (getattr(event, "message_str", "") or "").strip().split(maxsplit=1)
+            if len(raw) == 2 and raw[1].startswith(question or ""):
+                question = raw[1]
             planet = random.choice(PLANETS)
             zodiac = random.choice(ZODIAC_SIGNS)
             house = random.choice(HOUSES)
@@ -186,6 +101,7 @@ class ZhanxingDivinationPlugin(Star):
                 callback_prefix="zx",
                 fallback=DEFAULT_BUTTONS,
                 log=logger.warning,
+                wake_prefix=resolve_wake_prefix(self.context, event),
             )
             if not sent:
                 yield event.plain_result(text)

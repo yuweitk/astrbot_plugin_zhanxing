@@ -1,4 +1,4 @@
-{
+﻿{
   "buttons": {
     "description": "消息按钮",
     "hint": "可自由增删改按钮。相同行号的按钮排在同一行，最多 5 行、每行 5 个。动作类型见各字段说明。",
@@ -9,7 +9,7 @@
         "id": "again",
         "label": "再掷一次",
         "action": "command",
-        "value": "/占星",
+        "value": "占星",
         "style": "primary",
         "row": 0
       },
@@ -27,7 +27,7 @@
         "id": "symbol",
         "label": "查符号",
         "action": "input",
-        "value": "/占星符号 ",
+        "value": "占星符号 ",
         "style": "default",
         "row": 1
       }
